@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include "RingBuffer.hpp"
+
 
 #define CUPTI_CHECK(call)                                        \
   do {                                                           \
@@ -26,22 +28,14 @@
     }                                                            \
   } while(0)
 
-static const size_t BUF_SIZE  = 2 * 1024 * 1024;
-static const size_t ALIGN_VAL = 8;
+
+static CuptiRingBuffer g_ring;
 
 void CUPTIAPI bufferRequested(uint8_t **buffer,
                                size_t  *size,
                                size_t  *maxNumRecords)
 {
-  uint8_t *rawBuf = (uint8_t*)malloc(BUF_SIZE + ALIGN_VAL);
-  if (!rawBuf) 
-  { 
-	  fprintf(stderr, "OOM\n"); 
-	  exit(1); 
-  }
-  *buffer = (uint8_t*)(((uintptr_t)rawBuf + ALIGN_VAL - 1)
-                        & ~(ALIGN_VAL - 1));
-  *size   = BUF_SIZE;
+  *buffer = g_ring.aquire_slot(size);
   *maxNumRecords = 0;
 }
 
@@ -52,10 +46,21 @@ void CUPTIAPI bufferCompleted(CUcontext    ctx,
                                size_t       validSize) 
 {
   (void)ctx; (void)streamId; (void)size;
-  CUpti_Activity *record = NULL;
+  
+  // mark this lsot as ready for reading
+  g_ring.release_slot(buffer, validSize);
 
-  while (true) 
+  // drain all available slots
+  while (g_ring.has_data()) 
   {
+    
+    CuptiRingBuffer::Slots* slot = g_ring.peek_head();
+    if(!slot || slot->valid_size == 0)
+	    break;
+    // walk very record inside this slots
+    CUpti_Activity *record = NULL;
+    while(true){
+
     CUptiResult status = cuptiActivityGetNextRecord(
         buffer, validSize, &record);
 
@@ -89,9 +94,11 @@ void CUPTIAPI bufferCompleted(CUcontext    ctx,
     }
   }
 
-  free(buffer);
+  g_ring.consume_head();
+  }
 }
 
+// CUDA kernel to profile
 __global__ void vectorAdd(const float* A, const float* B,
                           float* C, int N) 
 {
@@ -101,13 +108,20 @@ __global__ void vectorAdd(const float* A, const float* B,
 
 int main() 
 {
-  printf("=== gpuprofiler : CUPTI hello world ===\n\n");
+  printf("=== gpuprofiler : CUPTI hello world with Ring Buffer ===\n\n");
+  printf("Ring buffer: %zu slots X %zu MB = %zu MB total upfront\n\n",
+		  CuptiRingBuffer::num_slots(),
+		  CuptiRingBuffer::slot_size() / (1024 * 1024),
+		  CuptiRingBuffer::num_slots() * 
+		  CuptiRingBuffer::slot_size() / (1024 * 1024));
 
+  // Register callbacks BEFORE any CUDA call
   CUPTI_CHECK(cuptiActivityRegisterCallbacks(
       bufferRequested, bufferCompleted));
 
   CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_KERNEL));
   CUPTI_CHECK(cuptiActivityEnable(CUPTI_ACTIVITY_KIND_MEMCPY));
+
 
   const int N = 1 << 20;
   size_t bytes = N * sizeof(float);
@@ -135,6 +149,7 @@ int main()
   CUDA_CHECK(cudaMemcpy(h_C, d_C, bytes, cudaMemcpyDeviceToHost));
   CUDA_CHECK(cudaDeviceSynchronize());
 
+  // flush any remaining CUPTI buffers
   CUPTI_CHECK(cuptiActivityFlushAll(0));
 
   cuptiActivityDisable(CUPTI_ACTIVITY_KIND_KERNEL);
@@ -142,7 +157,8 @@ int main()
 
   cudaFree(d_A); cudaFree(d_B); cudaFree(d_C);
   free(h_A); free(h_B); free(h_C);
-
-  printf("\nDone. If you saw KERNEL/MEMCPY lines above, CUPTI works!\n");
+	
+  printf("\nDone. Ring slots currently in use: %zu / %zu\n",
+		  g_ring.size(), CuptiRingBuffer::num_slots());
   return 0;
 }
